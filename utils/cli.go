@@ -122,6 +122,9 @@ func (fs *FlagSet) Usage() {
 
 var flagSet = NewFlagSet()
 
+// Version is set at release build time via -ldflags "-X file-compressor/utils.Version=vX.Y.Z".
+var Version = "dev"
+
 func initFlags() (map[string]interface{}, error) {
 	flagSet.Bool("v", "Print version")
 	flagSet.ArrayStr("c", "Input files or directories (recursive) to be compressed [strings]")
@@ -169,7 +172,7 @@ func ParseCLI() ([]string, string, string, MODE, string) {
 
 	if version {
 		ColorPrint(WHITE, "---------- SquirrelZip ----------\n")
-		ColorPrint(YELLOW, "Version: v1.0.10\n")
+		ColorPrint(YELLOW, "Version: "+Version+"\n")
 		// dev info
 		ColorPrint(WHITE, "Developed by: https://github.com/itsfuad/\n")
 		ColorPrint(WHITE, "---------------------------------")
