@@ -1,9 +1,11 @@
 package compressor
 
 import (
+	"bufio"
 	"encoding/binary"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -46,18 +48,16 @@ func CheckCompressionAlgorithm(algo string) error {
 // 7. Reads and compresses the input files using the specified algorithm.
 // 8. Calculates the size ratio between the original and compressed files.
 // 9. Returns the path of the compressed file, the size ratio, and any error encountered.
-func Compress(filenameStrs []string, outputDir, algorithm string, progressCallback utils.ProgressCallback) (string, utils.FilesRatio, error) {
-	fileMeta := utils.FilesRatio{}
+func Compress(filenameStrs []string, outputDir, algorithm string, progressCallback utils.ProgressCallback) (outputPath string, fileMeta utils.FilesRatio, err error) {
 	//check if files exist
 	for _, filenameStr := range filenameStrs {
-		if _, err := os.Stat(filenameStr); os.IsNotExist(err) {
-			return "", fileMeta, fmt.Errorf("file '%s' does not exist", filenameStr)
+		if _, err := os.Stat(filenameStr); err != nil {
+			return "", fileMeta, fmt.Errorf("cannot read '%s': %v", filenameStr, err)
 		}
 	}
 
 	// Check if the compression algorithm is supported
-	err := CheckCompressionAlgorithm(algorithm)
-	if err != nil {
+	if err := CheckCompressionAlgorithm(algorithm); err != nil {
 		return "", fileMeta, err
 	}
 
@@ -69,7 +69,11 @@ func Compress(filenameStrs []string, outputDir, algorithm string, progressCallba
 		return "", fileMeta, err
 	}
 
-	fileName := filenameStrs[0]
+	// name the archive after the first input's absolute base, so "-c ." gives "<dir>.sq", not "..sq"
+	fileName, err := filepath.Abs(filenameStrs[0])
+	if err != nil {
+		return "", fileMeta, fmt.Errorf(constants.FILE_STAT_ERROR, err)
+	}
 	ext := filepath.Ext(fileName)
 	fileName = strings.TrimSuffix(fileName, ext)
 	fileName = filepath.Base(fileName) + constants.COMPRESSED_FILE_EXT
@@ -80,7 +84,13 @@ func Compress(filenameStrs []string, outputDir, algorithm string, progressCallba
 		return "", fileMeta, fmt.Errorf(constants.ERROR_COMPRESS, err)
 	}
 
-	defer compressedFileOutput.Close()
+	// never leave a partial archive behind
+	defer func() {
+		compressedFileOutput.Close()
+		if err != nil {
+			os.Remove(fileName)
+		}
+	}()
 
 	// Report initial progress
 	if progressCallback != nil {
@@ -92,7 +102,7 @@ func Compress(filenameStrs []string, outputDir, algorithm string, progressCallba
 		return "", fileMeta, err
 	}
 
-	compressedStat, err := os.Stat(fileName)
+	compressedStat, err := compressedFileOutput.Stat()
 	if err != nil {
 		return "", fileMeta, fmt.Errorf(constants.FILE_STAT_ERROR, err)
 	}
@@ -104,37 +114,62 @@ func Compress(filenameStrs []string, outputDir, algorithm string, progressCallba
 		progressCallback(1.0, "Compression completed")
 	}
 
-	return fileName, fileMeta, err
+	return fileName, fileMeta, nil
 }
 
-// collectFiles gathers file information and returns the total size and file data array
-func collectFiles(filenameStrs []string, progressCallback utils.ProgressCallback) (uint64, []utils.FileData, error) {
+// collectFiles expands the inputs (files or directories, walked recursively) into the
+// regular files to archive. Entry names are relative to each input's parent directory,
+// so "-c ../data" stores "data/...", never a path that escapes on extraction.
+// The archive being written (exclude) is skipped when the output dir lies inside an input.
+func collectFiles(filenameStrs []string, exclude os.FileInfo, progressCallback utils.ProgressCallback) (uint64, []utils.FileData, error) {
 	fileDataArr := make([]utils.FileData, 0)
 	originalSize := uint64(0)
+	sources := make(map[string]string) // entry name -> input it came from
 
 	for i, filenameStr := range filenameStrs {
-		fileInfo, err := os.Stat(filenameStr)
+		root, err := filepath.Abs(filenameStr)
 		if err != nil {
-			return 0, nil, fmt.Errorf("failed to get file info: %v", err)
+			return 0, nil, fmt.Errorf(constants.FILE_STAT_ERROR, err)
 		}
+		base := filepath.Dir(root)
 
-		originalSize += uint64(fileInfo.Size())
-
-		if fileInfo.IsDir() {
-			if err := walkDir(filenameStr, &fileDataArr); err != nil {
-				return 0, nil, err
-			}
-		} else {
-			file, err := os.Open(filenameStr)
+		err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
-				return 0, nil, fmt.Errorf(constants.FILE_OPEN_ERROR, err)
+				return err
 			}
-
+			if d.IsDir() {
+				return nil
+			}
+			if !d.Type().IsRegular() {
+				utils.ColorPrint(utils.YELLOW, "\nSkipping non-regular file (symlink/device): "+path+"\n")
+				return nil
+			}
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
+			if os.SameFile(info, exclude) {
+				return nil
+			}
+			name, err := filepath.Rel(base, path)
+			if err != nil {
+				return err
+			}
+			name = filepath.ToSlash(name)
+			if prev, dup := sources[name]; dup {
+				return fmt.Errorf("'%s' and '%s' would both be stored as '%s'", prev, path, name)
+			}
+			sources[name] = path
 			fileDataArr = append(fileDataArr, utils.FileData{
-				Name:   filenameStr,
-				Size:   fileInfo.Size(),
-				Reader: file,
+				Path: path,
+				Name: name,
+				Size: info.Size(),
 			})
+			originalSize += uint64(info.Size())
+			return nil
+		})
+		if err != nil {
+			return 0, nil, fmt.Errorf("failed to read '%s': %v", filenameStr, err)
 		}
 
 		if progressCallback != nil {
@@ -146,11 +181,19 @@ func collectFiles(filenameStrs []string, progressCallback utils.ProgressCallback
 		}
 	}
 
+	if len(fileDataArr) == 0 {
+		return 0, nil, fmt.Errorf("no files to compress")
+	}
+
 	return originalSize, fileDataArr, nil
 }
 
-func ReadAndCompressFiles(filenameStrs []string, output io.Writer, algorithm string, progressCallback utils.ProgressCallback) (uint64, error) {
-	originalSize, fileDataArr, err := collectFiles(filenameStrs, progressCallback)
+func ReadAndCompressFiles(filenameStrs []string, output *os.File, algorithm string, progressCallback utils.ProgressCallback) (uint64, error) {
+	outputInfo, err := output.Stat()
+	if err != nil {
+		return 0, fmt.Errorf(constants.FILE_STAT_ERROR, err)
+	}
+	originalSize, fileDataArr, err := collectFiles(filenameStrs, outputInfo, progressCallback)
 	if err != nil {
 		return 0, err
 	}
@@ -220,7 +263,8 @@ func Decompress(compressedFilePath, outputDir string, progressCallback utils.Pro
 	defer compressedFile.Close()
 
 	// Read the compression algorithm
-	algorithm, err := readAlgorithm(compressedFile)
+	reader := bufio.NewReader(compressedFile)
+	algorithm, err := readAlgorithm(reader)
 	if err != nil {
 		return outputFiles, err
 	}
@@ -239,7 +283,7 @@ func Decompress(compressedFilePath, outputDir string, progressCallback utils.Pro
 	}
 
 	// Decompress the file
-	fileNames, err := WriteAndDecompressFiles(compressedFile, outputDir, algorithm, progressCallback)
+	fileNames, err := WriteAndDecompressFiles(reader, outputDir, algorithm, progressCallback)
 	if err != nil {
 		return outputFiles, err
 	}
@@ -321,48 +365,4 @@ func setOutputDir(outputDir *string, firstFilename string) {
 	if *outputDir == "" {
 		*outputDir = filepath.Dir(firstFilename)
 	}
-}
-
-// walkDir traverses the directory specified by filenameStr and collects information
-// about each file into the fileDataArr slice. It skips directories and only processes files.
-// Each file's data is stored in a utils.FileData struct, which includes the file's name,
-// size, and a reader for the file's contents.
-//
-// Parameters:
-//   - filenameStr: The path of the directory to walk.
-//   - fileDataArr: A pointer to a slice of utils.FileData where file information will be stored.
-//
-// Returns:
-//   - error: An error if the directory walk fails or if there are issues opening files.
-func walkDir(filenameStr string, fileDataArr *[]utils.FileData) error {
-	err := filepath.Walk(filenameStr, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return fmt.Errorf("failed to walk path: %v", err)
-		}
-
-		if info.IsDir() {
-			return nil
-		}
-
-		file, err := os.Open(path)
-		if err != nil {
-			return fmt.Errorf(constants.FILE_OPEN_ERROR, err)
-		}
-		defer file.Close()
-
-		fileData := utils.FileData{
-			Name:   path,
-			Size:   info.Size(),
-			Reader: file,
-		}
-
-		*fileDataArr = append(*fileDataArr, fileData)
-
-		return nil
-	})
-	if err != nil {
-		return fmt.Errorf("failed to walk directory: %v", err)
-	}
-
-	return nil
 }

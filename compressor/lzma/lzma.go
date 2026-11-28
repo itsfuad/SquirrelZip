@@ -34,7 +34,9 @@ func compressDataWithProgress(input io.Reader, output io.Writer, fileName string
 
 	var outBuf bytes.Buffer
 	pos := 0
-	dictionary := make(map[string]int)
+	dictionary := make(map[uint64]int)
+	const checkpoint = 64 * 1024
+	nextCheckpoint := checkpoint
 
 	for pos < len(data) {
 		match := findLongestMatch(data, pos, dictionary)
@@ -54,10 +56,20 @@ func compressDataWithProgress(input io.Reader, output io.Writer, fileName string
 			pos++
 		}
 
-		// Report progress every 0.01% for very smooth updates
-		if progressCallback != nil && totalBytes > 0 {
-			progress := float64(pos) / float64(totalBytes)
-			progressCallback(progress, fmt.Sprintf("Compressing: %s (%.2f%%)", fileName, progress*100))
+		if pos >= nextCheckpoint || pos == totalBytes {
+			nextCheckpoint = pos + checkpoint
+			// Rebuild from the last window only: older entries can never match (offset > window),
+			// so output is unchanged while memory stays bounded instead of growing with the file.
+			dictionary = make(map[uint64]int)
+			for i := max(0, pos-MaxWindowSize); i < pos; i++ {
+				updateDictionary(data, i, dictionary)
+			}
+
+			// report per checkpoint, not per token: formatting a message per byte dominated runtime
+			if progressCallback != nil {
+				progress := float64(pos) / float64(totalBytes)
+				progressCallback(progress, fmt.Sprintf("Compressing: %s (%.2f%%)", fileName, progress*100))
+			}
 		}
 	}
 
@@ -99,7 +111,7 @@ func decompressDataWithProgress(reader io.Reader, writer io.Writer, limiter uint
 
 // shouldStopDecompression checks if decompression should stop
 func shouldStopDecompression(dataRead, limiter uint64) bool {
-	return limiter > 0 && dataRead >= limiter
+	return dataRead >= limiter // limiter 0 is an empty file, not "unlimited"
 }
 
 // processDecompressionStep processes a single step in LZMA decompression
@@ -173,7 +185,7 @@ func handleMatch(reader io.Reader, outBuf *bytes.Buffer, buf []byte) error {
 	offset := int(binary.BigEndian.Uint16(buf[:2]))
 	length := int(buf[2])
 
-	if offset > outBuf.Len() {
+	if offset == 0 || offset > outBuf.Len() {
 		return fmt.Errorf("invalid offset")
 	}
 	startPos := outBuf.Len() - offset
@@ -183,7 +195,7 @@ func handleMatch(reader io.Reader, outBuf *bytes.Buffer, buf []byte) error {
 	return nil
 }
 
-func findLongestMatch(data []byte, pos int, dict map[string]int) Match {
+func findLongestMatch(data []byte, pos int, dict map[uint64]int) Match {
 	if pos >= len(data) {
 		return Match{0, 0}
 	}
@@ -191,9 +203,9 @@ func findLongestMatch(data []byte, pos int, dict map[string]int) Match {
 	maxLen := MinMatchLen - 1
 	bestMatch := Match{0, 0}
 
-	for length := MinMatchLen; length <= MaxWindowSize && pos+length <= len(data); length++ {
-		searchBytes := data[pos : pos+length]
-		if prevPos, exists := dict[string(searchBytes)]; exists {
+	// the dictionary only holds keys of MinMatchLen..2*MinMatchLen bytes (see updateDictionary)
+	for length := MinMatchLen; length <= MinMatchLen*2 && pos+length <= len(data); length++ {
+		if prevPos, exists := dict[dictKey(data[pos:pos+length])]; exists {
 			offset := pos - prevPos
 			if offset <= MaxWindowSize && length > maxLen {
 				maxLen = length
@@ -205,10 +217,19 @@ func findLongestMatch(data []byte, pos int, dict map[string]int) Match {
 	return bestMatch
 }
 
-func updateDictionary(data []byte, pos int, dict map[string]int) {
+func updateDictionary(data []byte, pos int, dict map[uint64]int) {
 	maxSubstringLen := MinMatchLen * 2
 	for length := MinMatchLen; length <= maxSubstringLen && pos+length <= len(data); length++ {
-		substr := string(data[pos : pos+length])
-		dict[substr] = pos
+		dict[dictKey(data[pos:pos+length])] = pos
 	}
+}
+
+// dictKey packs a substring of up to 7 bytes and its length into one map key,
+// avoiding a string allocation per lookup. The length prefix keeps keys of different lengths distinct.
+func dictKey(b []byte) uint64 {
+	key := uint64(len(b))
+	for _, c := range b {
+		key = key<<8 | uint64(c)
+	}
+	return key
 }

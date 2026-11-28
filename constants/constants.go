@@ -1,9 +1,10 @@
 package constants
 
 const (
-	BUFFER_SIZE      = 256
+	BUFFER_SIZE      = 32 * 1024
 	NO_PASSWORD byte = 43
-	PASSWORD    byte = 57
+	PASSWORD    byte = 57 // legacy insecure scheme, decrypt only
+	PASSWORD_V2 byte = 58
 
 	COMPRESSED_FILE_EXT = ".compressed"
 

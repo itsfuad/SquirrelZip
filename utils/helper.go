@@ -1,19 +1,20 @@
 package utils
 
 import (
-	"file-compressor/constants"
 	"fmt"
-	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
 )
 
+// FileData describes one file to archive: Path is where it lives on disk,
+// Name is the slash-separated relative name stored in the archive.
 type FileData struct {
-	Name   string
-	Size   int64
-	Reader io.Reader
+	Path string
+	Name string
+	Size int64
 }
 
 type Algorithm string
@@ -142,9 +143,17 @@ func InvalidateFileName(fileBase string, outputDir string) string {
 	return finalFile
 }
 
-func SafeDeleteFile(filePath string) {
-	err := os.Remove(filePath)
-	if err != nil {
-		ColorPrint(RED, fmt.Sprintf(constants.FILE_REMOVE_ERROR, err.Error())+"\n")
+// SafeJoin joins an archive entry name onto dir so it can never land outside dir.
+// Like tar, leading "/" and "../" are stripped (old archives stored such names as typed).
+func SafeJoin(dir, name string) (string, error) {
+	local := filepath.FromSlash(strings.TrimPrefix(path.Clean("/"+name), "/"))
+	if !filepath.IsLocal(local) {
+		return "", fmt.Errorf("unsafe path in archive: %q", name)
 	}
+	return filepath.Join(dir, local), nil
+}
+
+// CreateNewFile creates path for writing, refusing to overwrite an existing file.
+func CreateNewFile(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0666)
 }

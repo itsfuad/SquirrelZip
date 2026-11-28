@@ -5,15 +5,15 @@ SquirrelZip is a powerful command-line file compression and encryption tool writ
 ## Features
 
 - File compression with multiple algorithm support
-- Password-based encryption for compressed files
+- Password-based encryption (AES-256-GCM, PBKDF2-SHA256 key derivation, tamper/truncation detection)
 - Cross-platform support (Windows, Linux, macOS)
 - Command-line interface
 - Progress tracking and compression ratio reporting
-- Secure file handling with automatic cleanup
+- Safe extraction: entries can't escape the output directory, existing files are never overwritten
 
 # Supported Algorithms
-- Huffman
-- LZMA
+- `huffman` (default): byte-level Huffman coding. Good on text, ~no gain on already-compressed data.
+- `lzma`: a simple LZ77 variant (not real LZMA). Can make incompressible data (images, zips) larger.
 
 ## Installation
 
@@ -23,7 +23,7 @@ You can download pre-built binaries for your platform from the [Releases](https:
 
 ### Building from Source
 
-1. Ensure you have Go 1.22 or later installed
+1. Ensure you have Go 1.24 or later installed
 2. Clone the repository:
    ```bash
    git clone https://github.com/itsfuad/SquirrelZip.git
@@ -39,15 +39,16 @@ You can download pre-built binaries for your platform from the [Releases](https:
 ### Compressing Files
 
 ```bash
-SquirrelZip -c [files...] -o [output_dir] -p [password] -a [algorithm] -all
+SquirrelZip -c [files or dirs...] -o [output_dir] -p [password] -a [algorithm]
 ```
 
 Options:
-- `-c`: Input files or directory to be compressed
-- `-o`: Output directory (optional)
+- `-c`: Input files or directories (directories are included recursively, keeping their structure)
+- `-o`: Output directory (optional, defaults to the first input's directory)
 - `-p`: Password for encryption (optional)
 - `-a`: Compression algorithm (optional, defaults to "huffman")
-- `-all`: Read all files in the input directory (optional)
+
+The archive is named after the first input, e.g. `-c photos` creates `photos.sq`.
 
 ### Decompressing Files
 
@@ -59,6 +60,8 @@ Options:
 - `-d`: Input file to decompress
 - `-o`: Output directory (optional)
 - `-p`: Password for decryption (required if file was encrypted)
+
+Extraction stops with an error rather than overwrite an existing file; pick an empty `-o` directory.
 
 ### Additional Options
 - `-v`: Print version

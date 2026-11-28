@@ -105,6 +105,9 @@ func huffmanBuilder(node *Node, prefix string, codes *map[rune]string, frequency
 		return
 	}
 	if node.left == nil && node.right == nil {
+		if prefix == "" {
+			prefix = "0" // a lone root leaf (one distinct byte) still needs a 1-bit code
+		}
 		(*codes)[node.char] = prefix
 		return
 	}

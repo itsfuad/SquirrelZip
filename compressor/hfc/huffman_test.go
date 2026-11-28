@@ -229,11 +229,7 @@ func TestRebuildHuffmanTree(t *testing.T) {
 
 func RunFile(targetPath string, t *testing.T) {
 
-	tempCompressPath := "compress_output"
-	// Check if the output directory exists, create it if it doesn't
-	if err := utils.MakeOutputDir(tempCompressPath); err != nil {
-		t.Fatalf("failed to create output directory: %v", err)
-	}
+	tempCompressPath := t.TempDir()
 
 	targetStat, err := os.Stat(targetPath)
 	if err != nil {
@@ -255,9 +251,9 @@ func RunFile(targetPath string, t *testing.T) {
 	}
 
 	inputFileData := utils.FileData{
-		Name:   targetPath,
-		Size:   targetStat.Size(),
-		Reader: inputFile,
+		Path: targetPath,
+		Name: filepath.ToSlash(targetPath),
+		Size: targetStat.Size(),
 	}
 
 	// Compress
@@ -287,7 +283,7 @@ func RunFile(targetPath string, t *testing.T) {
 	compressedFile.Seek(0, io.SeekStart)
 
 	// Decompress
-	fileNames, err := Unzip(compressedFile, "decompress_output", nil)
+	fileNames, err := Unzip(compressedFile, t.TempDir(), nil)
 	if err != nil {
 		t.Fatalf("failed to decompress file: %v", err)
 	}
@@ -304,43 +300,15 @@ func RunFile(targetPath string, t *testing.T) {
 }
 
 func compareFiles(file1, file2 string, t *testing.T) {
-	//compare original and decompressed files data
-	originalFile, err := os.Open(file1)
+	original, err := os.ReadFile(file1)
 	if err != nil {
-		t.Fatalf("failed to open original file: %v", err)
+		t.Fatalf("failed to read original file: %v", err)
 	}
-	defer originalFile.Close()
-
-	decompressedFile, err := os.Open(file2)
+	decompressed, err := os.ReadFile(file2)
 	if err != nil {
-		t.Fatalf("failed to open decompressed file: %v", err)
+		t.Fatalf("failed to read decompressed file: %v", err)
 	}
-	defer decompressedFile.Close()
-
-	originalReader := io.Reader(originalFile)
-	decompressedReader := io.Reader(decompressedFile)
-
-	originalBytes := make([]byte, 128)
-	decompressedBytes := make([]byte, 128)
-
-	for {
-		n1, err1 := originalReader.Read(originalBytes)
-		n2, err2 := decompressedReader.Read(decompressedBytes)
-
-		if err1 != nil && err1 != io.EOF {
-			t.Fatalf("failed to read original file: %v", err1)
-		}
-
-		if err2 != nil && err2 != io.EOF {
-			t.Fatalf("failed to read decompressed file: %v", err2)
-		}
-
-		if n1 == 0 && n2 == 0 { // Reached EOF
-			break
-		}
-
-		if bytes.Equal(originalBytes, decompressedBytes) == false {
-			t.Fatal("original and decompressed data do not match")
-		}
+	if !bytes.Equal(original, decompressed) {
+		t.Fatal("original and decompressed data do not match")
 	}
 }

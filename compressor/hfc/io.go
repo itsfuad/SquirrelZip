@@ -1,6 +1,7 @@
 package hfc
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/binary"
 	"errors"
@@ -127,7 +128,7 @@ func ReadHuffmanCodes(file io.Reader) (map[rune]string, error) {
 
 		// Read the code bits (packed into bytes)
 		codeBits := make([]byte, int((codeLen+7)/8)) // (codeLen+7)/8 ensures enough space to hold all bits
-		if _, err := file.Read(codeBits); err != nil {
+		if _, err := io.ReadFull(file, codeBits); err != nil {
 			return nil, fmt.Errorf(constants.FILE_READ_ERROR, err)
 		}
 
@@ -325,6 +326,11 @@ type decompressionContext struct {
 
 // decompressDataWithProgress is the enhanced version that supports progress reporting
 func decompressDataWithProgress(reader io.Reader, writer io.Writer, codes map[rune]string, limiter uint64, fileName string, progressCallback utils.ProgressCallback) error {
+	// every encoded stream ends with a padded byte plus its bit count
+	if limiter < 2 {
+		return fmt.Errorf("archive is truncated or corrupt")
+	}
+
 	state := &decompressionState{
 		lastByte:      make([]byte, 1),
 		lastByteCount: make([]byte, 1),
@@ -349,12 +355,10 @@ func decompressDataWithProgress(reader io.Reader, writer io.Writer, codes map[ru
 
 // decompressionState holds the state during decompression
 type decompressionState struct {
-	lastByte          []byte
-	lastByteCount     []byte
-	leftOverByte      uint32
-	leftOverByteCount uint8
-	loopFlag          int
-	dataRead          uint64
+	lastByte      []byte
+	lastByteCount []byte
+	loopFlag      int
+	dataRead      uint64
 }
 
 // processDecompressionLoop handles the main decompression loop
@@ -367,9 +371,9 @@ func processDecompressionLoop(ctx *decompressionContext) error {
 		}
 
 		readBuffer := make([]byte, bytesToRead)
-		n, err := ctx.reader.Read(readBuffer)
-		if err != nil && err != io.EOF {
-			return err
+		n, err := io.ReadFull(ctx.reader, readBuffer)
+		if err != nil {
+			return fmt.Errorf("archive is truncated or corrupt: %v", err)
 		}
 
 		ctx.state.dataRead += uint64(n)
@@ -378,7 +382,7 @@ func processDecompressionLoop(ctx *decompressionContext) error {
 		reportDecompressionProgress(ctx.progressCallback, ctx.state.dataRead, ctx.limiter, ctx.fileName)
 
 		if n == 0 {
-			return finalizeDecompression(ctx.state, ctx.writer, ctx.root)
+			return finalizeDecompression(ctx.state, ctx.writer, ctx.currentNode, ctx.root)
 		}
 
 		if err := processDecompressionBuffer(readBuffer, n, ctx.state, &ctx.currentNode, ctx.root, ctx.writer); err != nil {
@@ -404,12 +408,12 @@ func reportDecompressionProgress(progressCallback utils.ProgressCallback, dataRe
 func processDecompressionBuffer(readBuffer []byte, n int, state *decompressionState, currentNode **Node, root *Node, writer io.Writer) error {
 	adjustBuffer(state.loopFlag, &n, &state.lastByte, &state.lastByteCount, &readBuffer)
 
-	return decompressFullByte(readBuffer, &state.leftOverByte, &state.leftOverByteCount, currentNode, &root, writer)
+	return decompressFullByte(readBuffer, currentNode, root, writer)
 }
 
 // finalizeDecompression handles the final decompression steps
-func finalizeDecompression(state *decompressionState, writer io.Writer, root *Node) error {
-	err := decompressRemainingBits(state.leftOverByte, state.leftOverByteCount, uint8(state.lastByteCount[0]), state.lastByte[0], writer, root)
+func finalizeDecompression(state *decompressionState, writer io.Writer, currentNode *Node, root *Node) error {
+	err := decompressRemainingBits(currentNode, uint8(state.lastByteCount[0]), state.lastByte[0], writer, root)
 	if err != nil {
 		return fmt.Errorf(constants.ERROR_COMPRESS, err)
 	}
@@ -444,39 +448,13 @@ func adjustBuffer(loopFlag int, n *int, lastByte *[]byte, lastByteCount *[]byte,
 	*readBuffer = (*readBuffer)[:*n-2]
 }
 
-// decompressFullByte processes a buffer of bytes to decompress data using a Huffman tree.
-// It traverses the tree based on the bits of each byte in the buffer and writes the decompressed
-// characters to the provided writer.
-//
-// Parameters:
-// - readBuffer: A slice of bytes containing the compressed data.
-// - leftOverByte: A pointer to an uint32 that holds the leftover bits from the previous byte.
-// - leftOverByteCount: A pointer to an uint8 that counts the number of leftover bits.
-// - currentNode: A double pointer to the current node in the Huffman tree.
-// - root: A double pointer to the root node of the Huffman tree.
-// - writer: An io.Writer where the decompressed data will be written.
-//
-// Returns:
-// - error: An error if writing to the writer fails, otherwise nil.
-func decompressFullByte(readBuffer []byte, leftOverByte *uint32, leftOverByteCount *uint8, currentNode **Node, root **Node, writer io.Writer) error {
+// decompressFullByte walks the Huffman tree bit by bit over readBuffer, writing a byte
+// at every leaf. currentNode carries a partially decoded code across buffers.
+func decompressFullByte(readBuffer []byte, currentNode **Node, root *Node, writer io.Writer) error {
 	for _, b := range readBuffer {
 		for i := 7; i >= 0; i-- {
-			bit := (b >> i) & 1
-			*leftOverByte <<= 1
-			*leftOverByte |= uint32(bit)
-			*leftOverByteCount++
-			if bit == 0 {
-				*currentNode = (*currentNode).left
-			} else {
-				*currentNode = (*currentNode).right
-			}
-			if (*currentNode).left == nil && (*currentNode).right == nil {
-				if _, err := writer.Write([]byte{byte((*currentNode).char)}); err != nil {
-					return fmt.Errorf(constants.FILE_WRITE_ERROR, err)
-				}
-				*currentNode = *root
-				*leftOverByte = 0
-				*leftOverByteCount = 0
+			if err := stepTree(currentNode, (b>>i)&1, root, writer); err != nil {
+				return err
 			}
 		}
 	}
@@ -484,53 +462,34 @@ func decompressFullByte(readBuffer []byte, leftOverByte *uint32, leftOverByteCou
 	return nil
 }
 
-// decompressRemainingBits processes the remaining bits from the last byte of a compressed stream,
-// traversing the Huffman tree to decode the bits and write the corresponding characters to the output.
-//
-// Parameters:
-//   - remainingBits: The bits that are left to be processed.
-//   - remainingBitsLen: The length of the remaining bits.
-//   - numOfBits: The number of bits to process from the last byte.
-//   - lastByte: The last byte from the compressed stream.
-//   - output: The writer where the decompressed data will be written.
-//   - root: The root node of the Huffman tree.
-//
-// Returns:
-//   - error: An error if writing to the output fails, otherwise nil.
-func decompressRemainingBits(remainingBits uint32, remainingBitsLen uint8, numOfBits uint8, lastByte byte, output io.Writer, root *Node) error {
-	// include the last byte in the remaining bits
+// decompressRemainingBits decodes the first numOfBits bits of the final (padded) byte,
+// continuing from currentNode where the previous buffer left off.
+func decompressRemainingBits(currentNode *Node, numOfBits uint8, lastByte byte, output io.Writer, root *Node) error {
 	for j := 7; j >= 8-int(numOfBits); j-- {
-		bit := (lastByte >> j) & 1
-		//remainingBits = (remainingBits << 1) | bit
-		remainingBits <<= 1
-		remainingBits |= uint32(bit)
-		remainingBitsLen++
-	}
-
-	if remainingBitsLen == 0 {
-		return nil
-	}
-
-	currentNode := root
-
-	for i := int(remainingBitsLen - 1); i >= 0; i-- {
-
-		bit := (remainingBits >> i) & 1
-
-		if bit == 0 {
-			currentNode = currentNode.left
-		} else {
-			currentNode = currentNode.right
-		}
-
-		if currentNode.left == nil && currentNode.right == nil {
-			if _, err := output.Write([]byte{byte(currentNode.char)}); err != nil {
-				return fmt.Errorf(constants.BUFFER_WRITE_ERROR, err)
-			}
-			currentNode = root
+		if err := stepTree(&currentNode, (lastByte>>j)&1, root, output); err != nil {
+			return err
 		}
 	}
 
+	return nil
+}
+
+// stepTree moves one bit down the tree and emits the byte when it reaches a leaf.
+func stepTree(currentNode **Node, bit byte, root *Node, writer io.Writer) error {
+	if bit == 0 {
+		*currentNode = (*currentNode).left
+	} else {
+		*currentNode = (*currentNode).right
+	}
+	if *currentNode == nil {
+		return fmt.Errorf("invalid Huffman code in archive")
+	}
+	if (*currentNode).left == nil && (*currentNode).right == nil {
+		if _, err := writer.Write([]byte{byte((*currentNode).char)}); err != nil {
+			return fmt.Errorf(constants.FILE_WRITE_ERROR, err)
+		}
+		*currentNode = root
+	}
 	return nil
 }
 
@@ -556,10 +515,20 @@ func processFileCompression(file utils.FileData, output io.Writer, codes map[run
 		return fmt.Errorf(constants.FILE_WRITE_ERROR, err)
 	}
 
-	// Compress and write the data
-	compressedLen, err := compressDataWithProgress(file.Reader, output, codes, file.Size, filepath.Base(file.Name), progressCallback)
+	input, err := os.Open(file.Path)
+	if err != nil {
+		return fmt.Errorf(constants.FILE_OPEN_ERROR, err)
+	}
+	defer input.Close()
+
+	// Compress and write the data (buffered: the encoder emits one byte at a time)
+	buffered := bufio.NewWriter(output)
+	compressedLen, err := compressDataWithProgress(input, buffered, codes, file.Size, filepath.Base(file.Name), progressCallback)
 	if err != nil {
 		return fmt.Errorf(constants.ERROR_COMPRESS, err)
+	}
+	if err := buffered.Flush(); err != nil {
+		return fmt.Errorf(constants.FILE_WRITE_ERROR, err)
 	}
 
 	// Seek back to write the actual compressed size
@@ -630,13 +599,14 @@ func generateCodes(files *[]utils.FileData, output io.Writer) (map[rune]string, 
 		}
 
 		//Get frequency map of the input data
-		if err := getFrequencyMap(file.Reader, &freq); err != nil {
-			return nil, fmt.Errorf("error generating frequency map for filedata: %w", err)
+		input, err := os.Open(file.Path)
+		if err != nil {
+			return nil, fmt.Errorf(constants.FILE_OPEN_ERROR, err)
 		}
-
-		//reset the seek
-		if _, err := file.Reader.(io.Seeker).Seek(0, io.SeekStart); err != nil {
-			return nil, err
+		err = getFrequencyMap(input, &freq)
+		input.Close()
+		if err != nil {
+			return nil, fmt.Errorf("error generating frequency map for filedata: %w", err)
 		}
 	}
 
@@ -721,26 +691,33 @@ func readFileName(input io.Reader, codes map[rune]string) (string, error) {
 
 // processFile handles the decompression of a single file
 func processFile(input io.Reader, outputPath string, fileName string, codes map[rune]string, progressCallback utils.ProgressCallback) (string, error) {
-	fileName = filepath.Join(outputPath, fileName)
+	fileName, err := utils.SafeJoin(outputPath, fileName)
+	if err != nil {
+		return "", err
+	}
 	dir := filepath.Dir(fileName)
 
 	if err := utils.MakeOutputDir(dir); err != nil {
 		return "", fmt.Errorf(constants.ERROR_CREATE_DIR, err)
 	}
 
-	outputFile, err := os.Create(fileName)
+	outputFile, err := utils.CreateNewFile(fileName)
 	if err != nil {
 		return "", fmt.Errorf(constants.FILE_CREATE_ERROR, err)
 	}
 	defer outputFile.Close()
+	buffered := bufio.NewWriter(outputFile)
 
 	var compressedSize uint64
 	if err := binary.Read(input, binary.LittleEndian, &compressedSize); err != nil {
 		return "", fmt.Errorf(constants.FILE_READ_ERROR, err)
 	}
 
-	if err := decompressDataWithProgress(input, outputFile, codes, compressedSize, filepath.Base(fileName), progressCallback); err != nil {
+	if err := decompressDataWithProgress(input, buffered, codes, compressedSize, filepath.Base(fileName), progressCallback); err != nil {
 		return "", fmt.Errorf(constants.ERROR_DECOMPRESS, err)
+	}
+	if err := buffered.Flush(); err != nil {
+		return "", fmt.Errorf(constants.FILE_WRITE_ERROR, err)
 	}
 
 	return fileName, nil

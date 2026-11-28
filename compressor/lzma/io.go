@@ -31,7 +31,13 @@ func processFileCompression(file utils.FileData, output io.Writer, progressCallb
 		return fmt.Errorf(constants.FILE_WRITE_ERROR, err)
 	}
 
-	compressedLen, err := compressDataWithProgress(file.Reader, output, filepath.Base(file.Name), progressCallback)
+	input, err := os.Open(file.Path)
+	if err != nil {
+		return fmt.Errorf(constants.FILE_OPEN_ERROR, err)
+	}
+	defer input.Close()
+
+	compressedLen, err := compressDataWithProgress(input, output, filepath.Base(file.Name), progressCallback)
 	if err != nil {
 		return fmt.Errorf(constants.ERROR_COMPRESS, err)
 	}
@@ -119,14 +125,17 @@ func readNumOfFiles(input io.Reader) (uint64, error) {
 
 // processFile handles the decompression of a single file
 func processFile(input io.Reader, outputPath string, fileName string, progressCallback utils.ProgressCallback) (string, error) {
-	fileName = filepath.Join(outputPath, fileName)
+	fileName, err := utils.SafeJoin(outputPath, fileName)
+	if err != nil {
+		return "", err
+	}
 	dir := filepath.Dir(fileName)
 
 	if err := utils.MakeOutputDir(dir); err != nil {
 		return "", fmt.Errorf(constants.ERROR_CREATE_DIR, err)
 	}
 
-	outputFile, err := os.Create(fileName)
+	outputFile, err := utils.CreateNewFile(fileName)
 	if err != nil {
 		return "", fmt.Errorf(constants.FILE_CREATE_ERROR, err)
 	}
